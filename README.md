@@ -4,10 +4,6 @@
 
 Android kiosk dashboard for the **KeeMASH** smart-home mesh (ESP32-S3 nodes + a PC agent). Designed to run full-screen, 24/7, on an old 1 GB Lenovo tablet (Android 5-era): everything is drawn on a single custom `View`, with reused `Paint` objects and no per-frame allocations.
 
-| Home | L2 · AI contact | Keyboard bridge |
-|---|---|---|
-| ![Home](docs/home-page.png) | ![L2](docs/l2-page.png) | ![Keyboard](docs/keyboard-page.png) |
-
 ## Pages
 
 | # | Page | What it shows |
