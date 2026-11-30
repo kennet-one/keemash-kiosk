@@ -38,6 +38,7 @@ public class DashboardView extends View {
 
     final SettingsCallback callback;
     final L2Panel l2;
+    final KbPanel kb;
     private final Paint bg = new Paint();
     private final Paint panel = new Paint();
     private final Paint panelBorder = new Paint();
@@ -120,15 +121,6 @@ public class DashboardView extends View {
     private volatile int mash3CodexWeekly = -1;
     private volatile long mash3CodexReset = 0;
 
-    // --- Keyboard bridge (page 8): laptop field draft + /api/kb endpoint state ---
-    private final android.graphics.RectF[] kbRects = new android.graphics.RectF[6];
-    private volatile boolean kbAvailable = false;
-    private volatile long kbStamp = 0;            // last successful /api/kb round-trip
-    private volatile boolean kbBusy = false;      // one sel/replace/clip op in flight
-    private volatile String kbResult = "";
-    private volatile long kbResultAt = 0;
-    private volatile String kbText = "";           // mirror of the laptop field draft
-    private String kbSentText = "";               // UI thread only: fragment already streamed
 
     // --- REBOOT NODE0 two-tap button (MESH page) ---
     private volatile long node0RebootArmedAt = 0;
@@ -229,7 +221,6 @@ public class DashboardView extends View {
     private float lastTouchX = -1;
     private float lastTouchY = -1;
 
-
     /** Find the slot for a tag or append it; nodeCount only grows per session. */
     private int slotForNode(String tag) {
         for (int i = 0; i < nodeCount; i++) {
@@ -276,6 +267,7 @@ public class DashboardView extends View {
         super(context);
         this.callback = cb;
         this.l2 = new L2Panel(this);
+        this.kb = new KbPanel(this);
         if (cb != null) {
             pcIpAddress = cb.getIp();
             pcPortNumber = cb.getPort();
@@ -317,7 +309,6 @@ public class DashboardView extends View {
         arcFg.setStyle(Paint.Style.STROKE);
         arcFg.setStrokeWidth(dp(10));
         arcFg.setColor(Color.parseColor("#FF6A00"));
-
 
         setOnLongClickListener(new OnLongClickListener() {
             @Override
@@ -362,11 +353,8 @@ public class DashboardView extends View {
                 }
             }
             if (page == 8) {
-                for (int i = 0; i < kbRects.length; i++) {
-                    if (kbRects[i] != null && kbRects[i].contains(x, y)) {
-                        kbTap(i);
-                        return true;
-                    }
+                if (kb.handleTap(x, y)) {
+                    return true;
                 }
             }
             if (page == 2) {
@@ -414,7 +402,7 @@ public class DashboardView extends View {
                             l2.requestStatus();
                         }
                         if (i == 8) {
-                            requestKbProbe();
+                            kb.requestProbe();
                         }
                         postInvalidate();
                         return true;
@@ -1142,7 +1130,7 @@ public class DashboardView extends View {
             l2.draw(canvas, w, h, topPad);
         } else if (page == 8) {
             // Page 9: КЛАВ - live typing handoff tablet -> laptop focused field
-            drawKbPage(canvas, w, h, topPad);
+            kb.draw(canvas, w, h, topPad);
         } else if (isMeshMode) {
             // Page 2, PC-down fallback: mesh summary cards
             drawCard(canvas, dp(12), topPad, panelW, panelH, "MESH CPU",
@@ -2681,321 +2669,14 @@ public class DashboardView extends View {
             return sb.toString();
         }
 
-
     /** L2 agent answer (delivered by MainActivity's uiHandler). */
     public void onL2Reply(int kind, String body) {
         l2.onReply(kind, body);
     }
 
-    private void requestKbProbe() {
-        if (callback != null) {
-            callback.onKb(0, null);
-        }
-    }
-
-    /** Rect indices: 0 take, 1 live type (primary), 2 replace, 3 enter, 4 backspace, 5 clip. */
-    private void kbTap(int i) {
-        if (callback == null) {
-            return;
-        }
-        performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
-        if (i == 1) {
-            showKbTypeDialog();
-            return;
-        }
-        if (i == 3) {
-            callback.onKb(3, kbKeyJson("enter", 1));
-            postInvalidate();
-            return;
-        }
-        if (i == 4) {
-            callback.onKb(3, kbKeyJson("backspace", 1));
-            postInvalidate();
-            return;
-        }
-        if (kbBusy) {
-            return;
-        }
-        kbBusy = true;
-        if (i == 0) {
-            kbResult = "";
-            callback.onKb(1, null);                       // take the laptop field text
-        } else if (i == 2) {
-            if (kbText == null || kbText.length() == 0) {
-                kbBusy = false;
-                kbResult = "чернетка порожня — спершу візьми з ноута або набери";
-                kbResultAt = android.os.SystemClock.elapsedRealtime();
-                postInvalidate();
-                return;
-            }
-            callback.onKb(4, kbJson("text", kbText));      // wholesale draft replace
-        } else if (i == 5) {
-            if (kbText == null || kbText.length() == 0) {
-                kbBusy = false;
-                kbResult = "чернетка порожня";
-                kbResultAt = android.os.SystemClock.elapsedRealtime();
-                postInvalidate();
-                return;
-            }
-            callback.onKb(5, kbJson("text", kbText));     // into the laptop clipboard
-        }
-        postInvalidate();
-    }
-
-    private static String kbJson(String key, String value) {
-        try {
-            org.json.JSONObject j = new org.json.JSONObject();
-            j.put(key, value);
-            return j.toString();
-        } catch (Exception e) {
-            return "{}";
-        }
-    }
-
-    private static String kbKeyJson(String key, int count) {
-        try {
-            org.json.JSONObject j = new org.json.JSONObject();
-            j.put("key", key);
-            j.put("count", count);
-            return j.toString();
-        } catch (Exception e) {
-            return "{}";
-        }
-    }
-
-    /** Live typing: every keystroke diff streams to the laptop's focused field. */
-    private void showKbTypeDialog() {
-        final Context context = callback != null ? callback.getContext() : null;
-        if (context == null) {
-            return;
-        }
-        LinearLayout box = new LinearLayout(context);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding((int) dip(20), (int) dip(12), (int) dip(20), (int) dip(6));
-        final EditText input = new EditText(context);
-        input.setHint("Друкуєш тут — летить у поле ноута…");
-        input.setSingleLine(false);
-        input.setMaxLines(6);
-        input.setText(kbText == null ? "" : kbText);
-        input.setSelection(input.getText().length());
-        kbSentText = input.getText().toString();
-        input.addTextChangedListener(new android.text.TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int a, int b, int c) {
-            }
-
-            @Override
-            public void afterTextChanged(android.text.Editable s) {
-                kbStreamSend(s.toString());
-            }
-        });
-        box.addView(input);
-        new AlertDialog.Builder(context)
-                .setTitle("КЛАВ · живий набір → НОУТ")
-                .setView(box)
-                .setPositiveButton("Готово", new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface dialog, int which) {
-                        kbText = input.getText().toString();
-                        postInvalidate();
-                    }
-                })
-                .setNegativeButton("Скасувати", null)
-                .setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
-                    @Override
-                    public void onDismiss(android.content.DialogInterface dialog) {
-                        kbText = input.getText().toString();
-                        postInvalidate();
-                    }
-                })
-                .show();
-    }
-
-    /** Diff the draft against what the laptop already has; stream only the delta. */
-    private void kbStreamSend(String cur) {
-        if (callback == null || cur == null) {
-            return;
-        }
-        String prev = kbSentText;
-        if (cur.equals(prev)) {
-            return;
-        }
-        try {
-            if (cur.length() > prev.length() && cur.startsWith(prev)) {
-                callback.onKb(2, kbJson("text", cur.substring(prev.length())));
-            } else if (cur.length() < prev.length() && prev.startsWith(cur)) {
-                callback.onKb(3, kbKeyJson("backspace", prev.length() - cur.length()));
-            } else {
-                callback.onKb(4, kbJson("text", cur));
-            }
-        } catch (Exception ignored) {
-        }
-        kbSentText = cur;
-    }
-
-    /** Agent answer for one /api/kb op (delivered on the UI thread). */
+    /** Keyboard-bridge answer (delivered by MainActivity's uiHandler). */
     public void onKbResult(int kind, String body) {
-        boolean ok = false;
-        String result = null;
-        try {
-            org.json.JSONObject j = body == null ? null : new org.json.JSONObject(body);
-            ok = j != null && j.optBoolean("ok", false);
-            if (kind == 0) {
-                if (!ok || j.optInt("kb", 0) != 1) {
-                    result = "агент ноута недосяжний або старий (без /api/kb)";
-                }
-            } else if (kind == 1) {
-                if (ok) {
-                    String text = j.optString("text", "");
-                    kbText = text;
-                    kbSentText = text;
-                    result = "взято з ноута: " + text.length() + " симв.";
-                } else {
-                    result = "поле ноута порожнє (" + (j == null ? "нема відповіді" : j.optString("error", "?")) + ")";
-                }
-            } else if (kind == 2) {
-                if (!ok) {
-                    result = "надсилання не вдалося";
-                }
-            } else if (kind == 3) {
-                if (!ok) {
-                    result = "клавіша не пройшла";
-                }
-            } else if (kind == 4) {
-                result = ok ? "текст замінено на ноуті" : "заміна не вдалася";
-            } else if (kind == 5) {
-                result = ok ? "у буфері ноута: " + (kbText == null ? 0 : kbText.length()) + " симв." : "буфер не встановлено";
-            }
-        } catch (Exception e) {
-            if (kind == 1 || kind == 4 || kind == 5) {
-                result = "агент відповів не-JSON";
-            }
-        }
-        if (ok) {
-            kbStamp = android.os.SystemClock.elapsedRealtime();
-        }
-        if (kind == 0) {
-            kbAvailable = ok;
-        } else {
-            kbAvailable = kbAvailable || ok;
-        }
-        kbBusy = false;
-        if (result != null) {
-            kbResult = result;
-            kbResultAt = android.os.SystemClock.elapsedRealtime();
-        }
-        postInvalidate();
-    }
-
-    private android.graphics.RectF kbRect(int i) {
-        if (kbRects[i] == null) {
-            kbRects[i] = new android.graphics.RectF();
-        }
-        return kbRects[i];
-    }
-
-    private void drawKbPage(Canvas canvas, int w, int h, int topPad) {
-        int side = dp(12);
-        int contentW = w - side * 2 - dp(112); // page buttons on the right edge
-
-        label.setColor(Color.parseColor("#8A93A6"));
-        canvas.drawText("КЛАВІАТУРА · НОУТ ⇄ ПЛАНШЕТ", side, topPad - dp(12), label);
-
-        long now = android.os.SystemClock.elapsedRealtime();
-        boolean fresh = kbStamp > 0 && (now - kbStamp) < 120000;
-        String status;
-        int statusColor;
-        if (fresh) {
-            status = "агент ноута на зв'язку · набране тут летить у фокусне поле ноута";
-            statusColor = Color.parseColor("#45D483");
-        } else {
-            status = kbBusy ? "агент ноута відповідає…" : "агент ноута недосяжний — клікни у поле вводу на ноуті та спробуй ще";
-            statusColor = kbBusy ? Color.parseColor("#F4BD52") : Color.parseColor("#F07178");
-        }
-        small.setColor(statusColor);
-        canvas.drawText(status, side, topPad + dp(12), small);
-
-        if (kbResult != null && kbResult.length() > 0) {
-            small.setColor((now - kbResultAt) < 8000 ? Color.parseColor("#F4BD52") : Color.parseColor("#4C5566"));
-            String r = kbResult;
-            float maxW = contentW - dp(16);
-            if (small.measureText(r) > maxW) {
-                while (r.length() > 1 && small.measureText("…" + r) > maxW) {
-                    r = r.substring(1);
-                }
-                r = "…" + r;
-            }
-            canvas.drawText(r, side, topPad + dp(34), small);
-        }
-
-        // Primary input pinned to the bottom (same place as the L2 input).
-        int inputH = dp(52);
-        int inputY = h - dp(16) - inputH;
-        kbRect(1).set(side, inputY, side + contentW, inputY + inputH);
-        canvas.drawRoundRect(kbRects[1], dp(14), dp(14), l2.l2InputFill);
-        canvas.drawRoundRect(kbRects[1], dp(14), dp(14), l2.l2InputBorder);
-        small.setColor(Color.parseColor("#E6EAF2"));
-        canvas.drawText("⌨ ЖИВИЙ НАБІР — друкуєш тут, текст іде на ноут", side + dp(18), inputY + inputH / 2 + dp(6), small);
-
-        // Key row above the input: ENTER and BACKSPACE.
-        int rowH = dp(44);
-        int rowGap = dp(10);
-        int halfW = (contentW - rowGap) / 2;
-        int row2Y = inputY - rowGap - rowH;
-        kbRect(3).set(side, row2Y, side + halfW, row2Y + rowH);
-        kbRect(4).set(side + halfW + rowGap, row2Y, side + contentW, row2Y + rowH);
-        drawKbBtn(canvas, kbRects[3], "⏎ ENTER", false);
-        drawKbBtn(canvas, kbRects[4], "⌫ BACKSPACE", false);
-
-        // Take-from-laptop and clipboard rows.
-        int row1Y = row2Y - rowGap - rowH;
-        kbRect(0).set(side, row1Y, side + halfW, row1Y + rowH);
-        kbRect(5).set(side + halfW + rowGap, row1Y, side + contentW, row1Y + rowH);
-        drawKbBtn(canvas, kbRects[0], "⇦ ВЗЯТИ З ПОЛЯ НОУТА", kbBusy);
-        drawKbBtn(canvas, kbRects[5], "📋 В БУФЕР НОУТА", kbBusy);
-
-        // Replace-all row.
-        int row0Y = row1Y - rowGap - rowH;
-        kbRect(2).set(side, row0Y, side + contentW, row0Y + rowH);
-        drawKbBtn(canvas, kbRects[2], "⇨ ЗАМІНИТИ ВСЕ В ПОЛІ НОУТА ЧЕРНЕТКОЮ", kbBusy);
-
-        // Draft preview fills the rest.
-        int prevY = topPad + dp(46);
-        int prevH = row0Y - rowGap - prevY;
-        drawPanel(canvas, side, prevY, contentW, prevH);
-        label.setColor(Color.parseColor("#E8ECF4"));
-        canvas.drawText("ЧЕРНЕТКА (те, що піде на ноут)", side + dp(16), prevY + dp(28), label);
-        String draft = kbText == null ? "" : kbText;
-        if (draft.length() == 0) {
-            small.setColor(Color.parseColor("#4C5566"));
-            canvas.drawText("порожньо — візьми текст з поля ноута кнопкою ⇦ або набери", side + dp(16), prevY + dp(56), small);
-            return;
-        }
-        float lineH = small.getTextSize() * 1.38f;
-        java.util.ArrayList<String> lines = l2.l2Wrap(draft, small, contentW - dp(36));
-        int maxLines = (int) ((prevH - dp(44)) / lineH);
-        if (maxLines < 1) {
-            maxLines = 1;
-        }
-        int from = Math.max(0, lines.size() - maxLines);
-        small.setColor(Color.parseColor("#C7CEDC"));
-        float y = prevY + dp(44) + lineH - dp(6);
-        for (int i = from; i < lines.size(); i++) {
-            canvas.drawText(lines.get(i), side + dp(16), y, small);
-            y += lineH;
-        }
-    }
-
-    private void drawKbBtn(Canvas canvas, android.graphics.RectF rect, String text, boolean busy) {
-        canvas.drawRoundRect(rect, dp(12), dp(12), l2.l2ChipFill);
-        canvas.drawRoundRect(rect, dp(12), dp(12), busy ? l2.l2ChipBorderDim : l2.l2ChipBorder);
-        small.setColor(Color.parseColor(busy ? "#4C5566" : "#C9D2E0"));
-        float tw = small.measureText(text);
-        canvas.drawText(text, rect.left + (rect.width() - tw) / 2, rect.top + rect.height() / 2 + dp(6), small);
+        kb.onResult(kind, body);
     }
 
     private int drawMapRow(Canvas canvas, int x, int y, int w, int h, String title, String value, boolean ok) {
@@ -3194,7 +2875,7 @@ public class DashboardView extends View {
         return cut + "...";
     }
 
-    private void drawPanel(Canvas canvas, int x, int y, int w, int h) {
+    void drawPanel(Canvas canvas, int x, int y, int w, int h) {
         RectF rect = new RectF(x, y, x + w, y + h);
         canvas.drawRoundRect(rect, dp(14), dp(14), panel);
         canvas.drawRoundRect(rect, dp(14), dp(14), panelBorder);
