@@ -1,0 +1,9 @@
+# build artifacts
+build/
+*.apk
+*.keystore
+
+# dev leftovers
+*.log
+*.txt
+shots/
